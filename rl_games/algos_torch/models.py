@@ -52,6 +52,7 @@ class BaseModelNetwork(nn.Module):
                 self.running_mean_std = torch.jit.script(RunningMeanStd(obs_shape))
 
     def norm_obs(self, observation):
+        #print('norm obs')
         with torch.no_grad():
             return self.running_mean_std(observation) if self.normalize_input else observation
 
@@ -232,7 +233,6 @@ class ModelA2CContinuous(BaseModel):
             input_dict['obs'] = self.norm_obs(input_dict['obs'])
             mu, sigma, value, states = self.a2c_network(input_dict)
             distr = torch.distributions.Normal(mu, sigma, validate_args=False)
-
             if is_train:
                 entropy = distr.entropy().sum(dim=-1)
                 prev_neglogp = -distr.log_prob(prev_actions).sum(dim=-1)
@@ -269,6 +269,7 @@ class ModelA2CContinuousLogStd(BaseModel):
         def __init__(self, a2c_network, **kwargs):
             BaseModelNetwork.__init__(self, **kwargs)
             self.a2c_network = a2c_network
+            #print('bikaaaaa')
             self.forward = torch.compile(mode="reduce-overhead")(self.forward)
 
         def get_aux_loss(self):
@@ -285,11 +286,15 @@ class ModelA2CContinuousLogStd(BaseModel):
 
         def forward(self, input_dict):
             torch.compiler.cudagraph_mark_step_begin()
-
+            #print('bika modela2ccontinouslogstd')
             is_train = input_dict.get('is_train', True)
             prev_actions = input_dict.get('prev_actions', None)
+            #print('obs in model wrapperbefore norm:', input_dict['obs'][0])
             input_dict['obs'] = self.norm_obs(input_dict['obs'])
-            mu, logstd, value, states = self.a2c_network(input_dict)
+            #print('obs in model wrapper:', input_dict['obs'][0])
+            # print("WRAPPER CALL", "train" if is_train else "eval", input_dict['obs'].std().item())
+            mu, logstd, value, states, wm_feat = self.a2c_network(input_dict)
+            #print('vgika norm')
             sigma = torch.exp(logstd)
             distr = torch.distributions.Normal(mu, sigma, validate_args=False)
             if is_train:
@@ -301,7 +306,7 @@ class ModelA2CContinuousLogStd(BaseModel):
                     'entropy': entropy,
                     'rnn_states': states,
                     'mus': mu,
-                    'sigmas': sigma
+                    'sigmas': sigma,
                 }
                 return result
             else:
@@ -313,7 +318,8 @@ class ModelA2CContinuousLogStd(BaseModel):
                     'actions': selected_action,
                     'rnn_states': states,
                     'mus': mu,
-                    'sigmas': sigma
+                    'sigmas': sigma,
+                    'wm_features': wm_feat
                 }
                 return result
 

@@ -25,6 +25,7 @@ class ReplayBuffer(object):
         self._rewards = np.zeros(size)
         self._actions = np.zeros(size, dtype=np.int32)
         self._dones = np.zeros(size, dtype=bool)
+        self.emb_ids = np.zeros(size, dtype=np.int32)
 
         self._maxsize = size
         self._next_idx = 0
@@ -33,7 +34,7 @@ class ReplayBuffer(object):
     def __len__(self):
         return self._curr_size
 
-    def add(self, obs_t, action, reward, obs_tp1, done):
+    def add(self, obs_t, action, reward, obs_tp1, done, emb_id=0):
 
         self._curr_size = min(self._curr_size + 1, self._maxsize )
 
@@ -42,26 +43,28 @@ class ReplayBuffer(object):
         self._rewards[self._next_idx] = reward
         self._actions[self._next_idx] = action
         self._dones[self._next_idx] = done
+        self.emb_ids[self._next_idx] = emb_id
 
         self._next_idx = (self._next_idx + 1) % self._maxsize
 
     def _get(self, idx):
-        return self._obses[idx], self._actions[idx], self._rewards[idx], self._next_obses[idx], self._dones[idx]
+        return self._obses[idx], self._actions[idx], self._rewards[idx], self._next_obses[idx], self._dones[idx], self.emb_ids[idx]
 
     def _encode_sample(self, idxes):
         batch_size = len(idxes)
-        obses_t, actions, rewards, obses_tp1, dones = [None] * batch_size, [None] * batch_size, [None] * batch_size, [None] * batch_size, [None] * batch_size
+        obses_t, actions, rewards, obses_tp1, dones, emb_ids = [None] * batch_size, [None] * batch_size, [None] * batch_size, [None] * batch_size, [None] * batch_size, [None] * batch_size
         it = 0
         for i in idxes:
             data = self._get(i)
-            obs_t, action, reward, obs_tp1, done = data
+            obs_t, action, reward, obs_tp1, done, emb_id = data
             obses_t[it] = np.array(obs_t, copy=False)
             actions[it] = np.array(action, copy=False)
             rewards[it] = reward
             obses_tp1[it] = np.array(obs_tp1, copy=False)
             dones[it] = done
+            emb_ids[it] = emb_id
             it = it + 1
-        return np.array(obses_t), np.array(actions), np.array(rewards), np.array(obses_tp1), np.array(dones)
+        return np.array(obses_t), np.array(actions), np.array(rewards), np.array(obses_tp1), np.array(dones), np.array(emb_ids)
 
     def sample(self, batch_size):
         """Sample a batch of experiences.
@@ -286,6 +289,97 @@ class VectorizedReplayBuffer:
         dones = self.dones[idxs]
 
         return obses, actions, rewards, next_obses, dones
+    
+
+class VectorizedRnnReplayBuffer:
+    """
+    Vectorized rnn, replay buffer implementation using Torch tensors.
+    """
+    def __init__(self, obs_shape, seq_length, rnn_shape, action_shape, capacity, device):
+        """Create Vectorized Replay buffer.
+        Parameters
+        ----------
+        size: int
+            Max number of transitions to store in the buffer. When the buffer
+            overflows the old memories are dropped.
+        See Also
+        --------
+        ReplayBuffer.__init__
+        """
+
+        self.device = device
+
+        self.obses = torch.empty((capacity, *obs_shape), dtype=torch.float32, device=self.device)
+        self.rnn_states = torch.empty((capacity, *rnn_shape), dtype=torch.float32, device=self.device)
+        self.next_obses = torch.empty((capacity, *obs_shape), dtype=torch.float32, device=self.device)
+        self.actions = torch.empty((capacity, *action_shape), dtype=torch.float32, device=self.device)
+        self.rewards = torch.empty((capacity, seq_length, 1), dtype=torch.float32, device=self.device)
+        self.dones = torch.empty((capacity, seq_length, 1), dtype=torch.bool, device=self.device)
+
+        self.capacity = capacity
+        self.idx = 0
+        self.full = False
+        self.seq_length = seq_length
+
+    def add(self, obs, action, reward, next_obs, done, rnn_state):
+
+        num_observations = obs.shape[0]
+        remaining_capacity = min(self.capacity - self.idx, num_observations)
+        # print('buffer add', num_observations, remaining_capacity, self.idx)
+        # print(self.obses.shape, obs.shape)
+        overflow = num_observations - remaining_capacity
+        if remaining_capacity < num_observations:
+            self.obses[0: overflow] = obs[-overflow:]
+            self.actions[0: overflow] = action[-overflow:]
+            self.rewards[0: overflow] = reward[-overflow:]
+            self.next_obses[0: overflow] = next_obs[-overflow:]
+            self.dones[0: overflow] = done[-overflow:]
+            self.rnn_states[0: overflow] = rnn_state[-overflow:]
+            self.full = True
+        self.obses[self.idx: self.idx + remaining_capacity] = obs[:remaining_capacity]
+        self.actions[self.idx: self.idx + remaining_capacity] = action[:remaining_capacity]
+        self.rewards[self.idx: self.idx + remaining_capacity] = reward[:remaining_capacity]
+        self.next_obses[self.idx: self.idx + remaining_capacity] = next_obs[:remaining_capacity]
+        self.dones[self.idx: self.idx + remaining_capacity] = done[:remaining_capacity]
+        self.rnn_states[self.idx: self.idx + remaining_capacity] = rnn_state[:remaining_capacity]
+
+        self.idx = (self.idx + num_observations) % self.capacity
+        self.full = self.full or self.idx == 0
+        # print('buffer after add', self.idx, self.full, self.obses[self.idx-1].shape, self.actions[self.idx-1].shape)
+
+    def sample(self, batch_size):
+        """Sample a batch of experiences.
+        Parameters
+        ----------
+        batch_size: int
+            How many transitions to sample.
+        Returns
+        -------
+        obses: torch tensor
+            batch of observations
+        actions: torch tensor
+            batch of actions executed given obs
+        rewards: torch tensor
+            rewards received as results of executing act_batch
+        next_obses: torch tensor
+            next set of observations seen after executing act_batch
+        not_dones: torch tensor
+            inverse of whether the episode ended at this tuple of (observation, action) or not
+        not_dones_no_max: torch tensor
+            inverse of whether the episode ended at this tuple of (observation, action) or not, specifically exlcuding maximum episode steps
+        """
+
+        idxs = torch.randint(0,
+                            self.capacity if self.full else self.idx,
+                            (batch_size,), device=self.device)
+        obses = self.obses[idxs]
+        actions = self.actions[idxs]
+        rewards = self.rewards[idxs]
+        next_obses = self.next_obses[idxs]
+        dones = self.dones[idxs]
+        rnn_states = self.rnn_states[idxs]
+
+        return obses, actions, rewards, next_obses, dones, rnn_states
 
 
 class ExperienceBuffer:
@@ -328,6 +422,7 @@ class ExperienceBuffer:
         self.aux_tensor_dict = aux_tensor_dict
         if self.aux_tensor_dict is not None:
             self._init_from_aux_dict(self.aux_tensor_dict)
+        print('initialized experience buffer with tensors:', self.tensor_dict.keys())
 
     def _init_from_env_info(self, env_info):
         obs_base_shape = self.obs_base_shape
@@ -342,7 +437,7 @@ class ExperienceBuffer:
         self.tensor_dict['values'] = self._create_tensor_from_space(val_space, obs_base_shape)
         self.tensor_dict['neglogpacs'] = self._create_tensor_from_space(gym.spaces.Box(low=0, high=1, shape=(), dtype=np.float32), obs_base_shape)
         self.tensor_dict['dones'] = self._create_tensor_from_space(gym.spaces.Box(low=0, high=1, shape=(), dtype=np.uint8), obs_base_shape)
-
+        self.tensor_dict['emb_ids'] = self._create_tensor_from_space(gym.spaces.Box(low=0, high=1, shape=(), dtype=np.float32), obs_base_shape)
         if self.is_discrete or self.is_multi_discrete:
             self.tensor_dict['actions'] = self._create_tensor_from_space(gym.spaces.Box(low=0, high=1, shape=self.actions_shape, dtype=int), obs_base_shape)
         if self.use_action_masks:
@@ -390,7 +485,8 @@ class ExperienceBuffer:
             for k, v in val.items():
                 self.tensor_dict[name][k][index, :] = v
         else:
-            self.tensor_dict[name][index, :] = val
+            if val is not None:
+                self.tensor_dict[name][index, :] = val
 
     def update_data_rnn(self, name, indices, play_mask, val):
         """

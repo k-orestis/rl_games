@@ -430,8 +430,10 @@ class A2CBase(BaseAlgorithm):
             'is_train': False,
             'prev_actions': None,
             'obs': processed_obs,
-            'rnn_states': self.rnn_states
+            'rnn_states': self.rnn_states,
+            'emb_ids': obs.get('emb_ids', None)
         }
+        # print('rl games obs:', obs.keys())
 
         with torch.no_grad():
             res_dict = self.model(input_dict)
@@ -440,9 +442,11 @@ class A2CBase(BaseAlgorithm):
                 input_dict = {
                     'is_train': False,
                     'states': states,
+                    'emb_ids': obs.get('emb_ids', None)
                 }
                 value = self.get_central_value(input_dict)
                 res_dict['values'] = value
+            res_dict['emb_ids'] = obs.get('emb_ids', None)
         return res_dict
 
     def get_values(self, obs):
@@ -455,6 +459,7 @@ class A2CBase(BaseAlgorithm):
                     'states': states,
                     'actions': None,
                     'is_done': self.dones,
+                    'emb_ids': obs.get('emb_ids', None)
                 }
                 value = self.get_central_value(input_dict)
             else:
@@ -464,7 +469,8 @@ class A2CBase(BaseAlgorithm):
                     'is_train': False,
                     'prev_actions': None,
                     'obs': processed_obs,
-                    'rnn_states': self.rnn_states
+                    'rnn_states': self.rnn_states,
+                    'emb_ids': obs.get('emb_ids', None)
                 }
                 result = self.model(input_dict)
                 value = result['values']
@@ -488,6 +494,7 @@ class A2CBase(BaseAlgorithm):
             'has_central_value': self.has_central_value,
             'use_action_masks': self.use_action_masks
         }
+        print('Initializing experience buffer with algo_info:', algo_info, self.env_info)
         self.experience_buffer = ExperienceBuffer(self.env_info, algo_info, self.ppo_device)
 
         val_shape = (self.horizon_length, batch_size, self.value_size)
@@ -553,7 +560,7 @@ class A2CBase(BaseAlgorithm):
     def env_step(self, actions):
         actions = self.preprocess_actions(actions)
         obs, rewards, dones, infos = self.vec_env.step(actions)
-
+        #print('env step:', obs.keys())
         if self.is_tensor_obses:
             if self.value_size == 1:
                 rewards = rewards.unsqueeze(1)
@@ -703,7 +710,7 @@ class A2CBase(BaseAlgorithm):
             self.scaler.load_state_dict(weights['scaler'])
 
     def set_weights(self, weights):
-        self.model.load_state_dict(weights['model'])
+        self.model.load_state_dict(weights['model'], strict=False)
         self.set_stats_weights(weights)
 
     def get_param(self, param_name):
@@ -770,25 +777,28 @@ class A2CBase(BaseAlgorithm):
 
     def play_steps(self):
         update_list = self.update_list
-
+        weights = []
         step_time = 0.0
-
+        #print('self obs keys before play steps:', self.obs.keys())
         for n in range(self.horizon_length):
             if self.use_action_masks:
                 masks = self.vec_env.get_action_masks()
                 res_dict = self.get_masked_action_values(self.obs, masks)
             else:
                 res_dict = self.get_action_values(self.obs)
+            # print('inside play_steps', n, self.obs['obs'].shape)
             self.experience_buffer.update_data('obses', n, self.obs['obs'])
             self.experience_buffer.update_data('dones', n, self.dones)
-
+            #print('keys in res_dict:', res_dict.keys())
             for k in update_list:
+                #print(f'Updating experience buffer for {k} at step {n}')
                 self.experience_buffer.update_data(k, n, res_dict[k])
             if self.has_central_value:
                 self.experience_buffer.update_data('states', n, self.obs['states'])
 
             step_time_start = time.perf_counter()
             self.obs, rewards, self.dones, infos = self.env_step(res_dict['actions'])
+            # print('actions', res_dict['actions'].min(), res_dict['actions'].max(), res_dict['actions'].mean(), res_dict['actions'].std())
             step_time_end = time.perf_counter()
 
             step_time += (step_time_end - step_time_start)
@@ -816,6 +826,8 @@ class A2CBase(BaseAlgorithm):
             self.current_rewards = self.current_rewards * not_dones.unsqueeze(1)
             self.current_shaped_rewards = self.current_shaped_rewards * not_dones.unsqueeze(1)
             self.current_lengths = self.current_lengths * not_dones
+            #print('obs', self.obs.keys())
+            weights.append(self.obs.get('weights', None))
 
         last_values = self.get_values(self.obs)
 
@@ -830,6 +842,10 @@ class A2CBase(BaseAlgorithm):
         batch_dict['returns'] = swap_and_flatten01(mb_returns)
         batch_dict['played_frames'] = self.batch_size
         batch_dict['step_time'] = step_time
+        # === Flatten and attach weights ===
+        if weights[0] is not None:
+            env_weights_tensor = torch.stack(weights)  # shape: (horizon_length, num_envs)
+            batch_dict['weights'] = swap_and_flatten01(env_weights_tensor)
 
         return batch_dict
 
@@ -1211,7 +1227,7 @@ class ContinuousA2CBase(A2CBase):
 
     def init_tensors(self):
         A2CBase.init_tensors(self)
-        self.update_list = ['actions', 'neglogpacs', 'values', 'mus', 'sigmas']
+        self.update_list = ['actions', 'neglogpacs', 'values', 'mus', 'sigmas', 'emb_ids']
         self.tensor_list = self.update_list + ['obses', 'states', 'dones']
 
     def train_epoch(self):
@@ -1241,7 +1257,6 @@ class ContinuousA2CBase(A2CBase):
         b_losses = []
         entropies = []
         kls = []
-
         for mini_ep in range(0, self.mini_epochs_num):
             ep_kls = []
             for i in range(len(self.dataset)):
@@ -1293,6 +1308,7 @@ class ContinuousA2CBase(A2CBase):
         sigmas = batch_dict['sigmas']
         rnn_states = batch_dict.get('rnn_states', None)
         rnn_masks = batch_dict.get('rnn_masks', None)
+        emb_ids = batch_dict.get('emb_ids', None)
 
         advantages = returns - values
 
@@ -1331,6 +1347,8 @@ class ContinuousA2CBase(A2CBase):
         dataset_dict['rnn_masks'] = rnn_masks
         dataset_dict['mu'] = mus
         dataset_dict['sigma'] = sigmas
+        dataset_dict['emb_ids'] = emb_ids
+        dataset_dict['weights'] = batch_dict.get('weights', None)
 
         self.dataset.update_values_dict(dataset_dict)
 
@@ -1343,6 +1361,7 @@ class ContinuousA2CBase(A2CBase):
             dataset_dict['obs'] = batch_dict['states']
             dataset_dict['dones'] = dones
             dataset_dict['rnn_masks'] = rnn_masks
+            dataset_dict['emb_ids'] = emb_ids
             self.central_value_net.update_dataset(dataset_dict)
 
     def train(self):

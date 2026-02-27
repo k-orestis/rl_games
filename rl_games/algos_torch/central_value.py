@@ -220,6 +220,7 @@ class CentralValueTrain(nn.Module):
         obs_batch = self._preproc_obs(obs_batch)
         res_dict = self.forward({
             'obs': obs_batch,
+            'emb_ids': input_dict.get('emb_ids', None),
             'actions': actions,
             'rnn_states': self.rnn_states,
             'is_train': False
@@ -306,7 +307,8 @@ class CentralValueTrain(nn.Module):
             'obs': obs_batch,
             'actions': actions_batch,
             'seq_length': self.seq_length,
-            'dones': dones_batch
+            'dones': dones_batch,
+            'emb_ids': batch.get('emb_ids', None),
         }
         if self.is_rnn:
             batch_dict['rnn_states'] = batch['rnn_states']

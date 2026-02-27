@@ -106,7 +106,8 @@ class A2CAgent(a2c_common.ContinuousA2CBase):
         return_batch,
         mu,
         entropy,
-        rnn_masks
+        rnn_masks,
+        weights=None
     ):
         a_loss = actor_loss_func(old_action_log_probs_batch, action_log_probs, advantage, self.ppo, curr_e_clip)
         if self.has_value_loss:
@@ -126,7 +127,13 @@ class A2CAgent(a2c_common.ContinuousA2CBase):
             b_loss = self.bound_loss(mu)
         else:
             b_loss = torch.zeros(1, device=self.ppo_device)
-
+        if weights is not None:
+            #weights = weights.view(-1, 1)  # shape align [B,1]
+            a_loss = a_loss * weights
+            c_loss = c_loss.squeeze(-1) * weights
+            #entropy = entropy * weights  # optional: you might not want to weight entropy
+            b_loss = b_loss * weights
+        # print('losses shapes 2:', a_loss.shape, c_loss.shape, entropy.shape, b_loss.shape) #8*2048
         losses, sum_mask = torch_ext.apply_masks([a_loss.unsqueeze(1), c_loss, entropy.unsqueeze(1), b_loss.unsqueeze(1)], rnn_masks)
         a_loss, c_loss, entropy, b_loss = losses[0], losses[1], losses[2], losses[3]
         loss = a_loss + 0.5 * c_loss * self.critic_coef - entropy * self.entropy_coef + b_loss * self.bounds_loss_coef
@@ -149,6 +156,8 @@ class A2CAgent(a2c_common.ContinuousA2CBase):
         return_batch = input_dict['returns']
         actions_batch = input_dict['actions']
         obs_batch = input_dict['obs']
+        emb_id = input_dict.get('emb_ids', None)
+        #print('embs in calc grad train:', emb_id)
         obs_batch = self._preproc_obs(obs_batch)
 
         lr_mul = 1.0
@@ -158,6 +167,7 @@ class A2CAgent(a2c_common.ContinuousA2CBase):
             'is_train': True,
             'prev_actions': actions_batch,
             'obs': obs_batch,
+            'emb_ids': emb_id
         }
 
         rnn_masks = None
@@ -176,7 +186,7 @@ class A2CAgent(a2c_common.ContinuousA2CBase):
             entropy = res_dict['entropy']
             mu = res_dict['mus']
             sigma = res_dict['sigmas']
-
+            weights = input_dict.get('weights', None)
             loss, a_loss, c_loss, entropy, b_loss, sum_mask = self.calc_losses(
                 self.actor_loss_func,
                 old_action_log_probs_batch,
@@ -188,7 +198,8 @@ class A2CAgent(a2c_common.ContinuousA2CBase):
                 return_batch,
                 mu,
                 entropy,
-                rnn_masks
+                rnn_masks,
+                weights
             )
 
             aux_loss = self.model.get_aux_loss()
@@ -206,7 +217,6 @@ class A2CAgent(a2c_common.ContinuousA2CBase):
             else:
                 for param in self.model.parameters():
                     param.grad = None
-
         self.scaler.scale(loss).backward()
         #TODO: Refactor this ugliest code of they year
         self.trancate_gradients_and_step()

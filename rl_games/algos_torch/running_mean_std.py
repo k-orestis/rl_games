@@ -9,7 +9,7 @@ class RunningMeanStd(nn.Module):
     """Tracks the running mean and variance of input data."""
     def __init__(self, insize, epsilon=1e-05, per_channel=False, norm_only=False):
         super(RunningMeanStd, self).__init__()
-        print('RunningMeanStd: ', insize)
+        #print('RunningMeanStd: ', insize)
         self.insize = insize
         self.epsilon = epsilon
 
@@ -48,6 +48,7 @@ class RunningMeanStd(nn.Module):
         return new_mean, new_var, new_count
 
     def forward(self, input, denorm:bool=False, mask:Optional[torch.Tensor]=None):
+        #print('inside norm',self.per_channel, denorm, self.norm_only, self.running_mean.shape, self.running_mean) #False, False, False
         if self.training:
             if mask is not None:
                 mean, var = torch_ext.get_mean_var_with_masks(input, mask)
@@ -63,7 +64,6 @@ class RunningMeanStd(nn.Module):
                 var,
                 input.size(0)
             )
-
         # change shape
         if self.per_channel:
             if len(self.insize) == 3:
@@ -81,7 +81,7 @@ class RunningMeanStd(nn.Module):
         else:
             current_mean = self.running_mean
             current_var = self.running_var
-
+        #print('bika')
         # get output
         if denorm:
             y = torch.clamp(input, min=-5.0, max=5.0)

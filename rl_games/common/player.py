@@ -269,8 +269,9 @@ class BasePlayer(object):
     def init_rnn(self):
         if self.is_rnn:
             rnn_states = self.model.get_default_rnn_state()
-            self.states = [torch.zeros((s.size()[0], self.batch_size, s.size(
-            )[2]), dtype=torch.float32).to(self.device) for s in rnn_states]
+            self.states = [rnn_state.to(self.device) for rnn_state in rnn_states]
+            #[torch.zeros((s.size()[0], self.batch_size, s.size(
+            #)[2]), dtype=torch.float32).to(self.device) for s in rnn_states]
 
     def run(self):
         render = self.render_env

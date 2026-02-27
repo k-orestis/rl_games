@@ -37,6 +37,7 @@ class PpoPlayerContinuous(BasePlayer):
             'normalize_value': self.normalize_value,
             'normalize_input': self.normalize_input,
         } 
+        print(self.network)
         self.model = self.network.build(config)
         self.model.to(self.device)
         self.model.eval()
@@ -45,6 +46,7 @@ class PpoPlayerContinuous(BasePlayer):
     def get_action(self, obs, is_deterministic = False):
         if self.has_batch_dimension == False:
             obs = unsqueeze_obs(obs)
+        #print('obs in player:', obs[0])
         obs = self._preproc_obs(obs)
         input_dict = {
             'is_train': False,
@@ -55,8 +57,10 @@ class PpoPlayerContinuous(BasePlayer):
         with torch.no_grad():
             res_dict = self.model(input_dict)
         mu = res_dict['mus']
+        #print('mu in player:', mu[0])
         action = res_dict['actions']
         self.states = res_dict['rnn_states']
+        #print('is deterministic:', is_deterministic)
         if is_deterministic:
             current_action = mu
         else:
@@ -71,7 +75,7 @@ class PpoPlayerContinuous(BasePlayer):
 
     def restore(self, fn):
         checkpoint = torch_ext.load_checkpoint(fn)
-        self.model.load_state_dict(checkpoint['model'])
+        self.model.load_state_dict(checkpoint['model'], strict=False)
         if self.normalize_input and 'running_mean_std' in checkpoint:
             self.model.running_mean_std.load_state_dict(checkpoint['running_mean_std'])
 
@@ -245,3 +249,72 @@ class SACPlayer(BasePlayer):
 
     def reset(self):
         pass
+
+
+class ImitationPlayer(BasePlayer):
+    def __init__(self, params):
+        BasePlayer.__init__(self, params)
+        self.network = self.config['network']
+        self.actions_num = self.action_space.shape[0]
+        self.actions_low = torch.from_numpy(self.action_space.low.copy()).float().to(self.device)
+        self.actions_high = torch.from_numpy(self.action_space.high.copy()).float().to(self.device)
+        self.normalize_input = self.config['normalize_input']
+        
+        obs_shape = self.obs_shape
+        config = {
+            'actions_num': self.actions_num,
+            'input_shape': obs_shape,
+            'normalize_input': self.normalize_input,
+            'num_seqs': self.num_agents,
+            'obs_dim': self.obs_shape[0],
+            'action_dim': self.actions_num,
+        }
+        
+        self.model = self.network.build(config)
+        self.model.to(self.device)
+        self.model.eval()
+        self.is_rnn = self.model.is_rnn()
+        
+    def get_action(self, obs, is_deterministic=True):
+        #if self.has_batch_dimension == False:
+        #    print('unsqueeze')
+        #    obs = unsqueeze_obs(obs)
+        obs = self._preproc_obs(obs)
+        input_dict = {
+            'is_train': False,
+            'prev_actions': None,
+            'obs': obs,
+            'rnn_states': self.states
+        }
+        with torch.no_grad():
+            res_dict = self.model(input_dict)
+        mu = res_dict['mus']
+        action = res_dict['actions']
+        self.states = res_dict['rnn_states']
+        if is_deterministic:
+            current_action = mu
+        else:
+            current_action = action
+        if self.has_batch_dimension == False:
+            current_action = torch.squeeze(current_action.detach())
+        # print('action in player:', current_action[10:12].cpu().numpy(), self.states, obs[10:12])
+        # Rescale actions if needed
+        if self.clip_actions:
+            return rescale_actions(self.actions_low, self.actions_high, torch.clamp(current_action, -1.0, 1.0))
+        else:
+            return current_action        
+
+        
+    def restore(self, fn):
+        checkpoint = torch_ext.load_checkpoint(fn)
+        self.model.load_state_dict(checkpoint['model'])
+
+        if self.normalize_input and 'running_mean_std' in checkpoint:
+            self.model.running_mean_std.load_state_dict(checkpoint['running_mean_std'])
+
+        env_state = checkpoint.get('env_state', None)
+        if self.env is not None and env_state is not None:
+            self.env.set_env_state(env_state)
+        
+    def reset(self):
+        self.init_rnn()
